@@ -2,6 +2,7 @@
 
 use eyre::WrapErr as _;
 use std::time::Duration;
+use tracing::warn;
 
 /// Force-install the default crypto provider.
 ///
@@ -89,6 +90,70 @@ pub(crate) async fn fetch_bootnodes(
 
     Ok(resp
         .get(&chain_id.to_string())
-        .map(reth_network_peers::parse_nodes)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(
+                    |entry| match entry.parse::<reth_network_peers::NodeRecord>() {
+                        Ok(record) => Some(record),
+                        Err(err) => {
+                            warn!(
+                                %err,
+                                entry = entry.as_str(),
+                                chain_id,
+                                endpoint,
+                                "skipping invalid bootnode entry from endpoint"
+                            );
+                            None
+                        }
+                    },
+                )
+                .collect()
+        })
         .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    const VALID_ENODE: &str = "enode://ac906289e4b7f12df423d654c5a962b6ebe5b3a74cc9e06292a85221f9a64a6f1cfdd6b714ed6dacef51578f92b34c60ee91e9ede9c7f8fadc4d347326d95e2b@146.190.13.128:30303";
+
+    async fn serve_bootnodes(body: String) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn fetch_bootnodes_skips_malformed_entries() {
+        let endpoint = serve_bootnodes(format!(
+            r#"{{"4217": ["{VALID_ENODE}", "enode://not-a-node", ""]}}"#
+        ))
+        .await;
+
+        let nodes = fetch_bootnodes(&endpoint, 4217).await.unwrap();
+
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].address,
+            IpAddr::V4(Ipv4Addr::new(146, 190, 13, 128))
+        );
+        assert_eq!(nodes[0].tcp_port, 30303);
+    }
 }
